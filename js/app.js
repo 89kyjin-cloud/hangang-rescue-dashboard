@@ -369,88 +369,6 @@ function calcSlackWater(waterPts, nowTime, rateCmHr){
   };
 }
 
-// ── 조석 역류 반영 유속 (방향 신뢰 · 크기 참고) ─────────────────
-// 지금까지 유속은 항상 하류(양수)로만 계산됨. 밀물 역류 시 실제로는
-// 상류(음수) 흐름이 발생하므로, 신곡보 역류 판정 + 수위 변화율로 방향을 보정한다.
-// 원칙:
-//  - 방향(부호): 신곡보 owl-swl 역류 판정 + 교량 수위 상승/하강으로 결정 → 신뢰도 중~높음
-//  - 크기: HQ곡선 또는 수위변화율 경험식 → 신뢰도 낮음(참고용)
-// 반환: {signedVel, absVel, dir, dirLabel, note} 또는 null
-function applyReverseFlow(hqVel, tideActive, rateCmHr, slackState, damRise, cont){
-  const absHq = hqVel!=null ? Math.abs(hqVel) : null;
-
-  const damSurging = damRise!=null && damRise >= 100; // 방류 급증(㎥/s/h)
-
-  // ★ 2026-07-24 수정: "수위 변화율≈0 → 정조" 사전판정을 최상위에서 제거함.
-  //   이 가정은 저유량·조석지배 상황에서만 유효함 — 고유량(홍수) 상황에서는
-  //   유입=유출 균형(steady state)이라 수위는 안 변해도 실제 유속은 매우 클 수 있음
-  //   (HQ곡선 기울기가 고유량 구간에서 평평해지기 때문). 실측 사례: 방류
-  //   3,358㎥/s(기준 200의 17배)에서 수위변화 -4cm/h로 "정조" 오판정 발생.
-  //   연속방정식(cont)은 유량(Q) 자체로 정조를 판정하므로(Math.abs(Q/area)<0.03m/s)
-  //   방류량 크기와 무관하게 정확함 — 그래서 cont가 있으면 항상 cont를 우선한다.
-  // ★ 1순위: 연속방정식(질량보존) — 조석 역류 구간에서도 성립
-  if(cont){
-    const v=cont.vel, a=Math.abs(v);
-    const gapNote = (cont.gapKm!=null && cont.gapKm>10) ? ` ⚠ 실측 관측소 간 공백 ${cont.gapKm}km — 보간으로 국지신호 희석 가능` : '';
-    const detail=`구간 ${cont.reachKm}km·수면적 ${cont.surfAreaKm2}km² · 저류 ${cont.dVdt>0?'+':''}${cont.dVdt}㎥/s · 통과유량 ${cont.Q}㎥/s${gapNote}`;
-    // ★ 2026-08-17 신규: 실측(부이 투하) 검증 결과, 구간적분(0~20km대)이 먼 관측소
-    // 데이터에 끌려가 로컬 실제 흐름(거의 정조)과 어긋나는 사례 확인(성산대교).
-    // 2026-07-24에 "수위변화≈0→정조" 사전판정을 없앤 건 고유량(그때 3,358㎥/s,
-    // 기준의 17배)에서만 깨지는 가정이었음 — 방류량이 평범한 수준(HIGH_DISCHARGE_CMS
-    // 미만)일 때는 이 교량 자신의 실측 변화율이 정조 임계값 이내면 구간적분보다
-    // 로컬 실측을 우선한다(로컬 신호가 더 직접적이고, 부이로 실측 검증됨).
-    const HIGH_DISCHARGE_CMS = 1000; // 2026-07 실제 오판정 사례(3,358)보다 훨씬 낮게, 평상시 방류(~150~400)보단 훨씬 높게 설정
-    const impliedDamCms = (cont.Q!=null && cont.dVdt!=null) ? cont.Q + cont.dVdt : null;
-    const localNearSlack = rateCmHr!=null && Math.abs(rateCmHr) < SLACK_RATE_THRESHOLD;
-    const highDischarge = impliedDamCms!=null && impliedDamCms >= HIGH_DISCHARGE_CMS;
-    if(cont.dir!=='slack' && localNearSlack && !highDischarge){
-      return {signedVel:0, absVel:0, dir:'slack', dirLabel:'정조(국지 실측 우선)', reliable:cont.reliable,
-              src:'실측 변화율(국지) 우선 — 구간적분과 불일치',
-              note:`이 교량 실측 변화율 ${rateCmHr}cm/h(정조 임계값 ${SLACK_RATE_THRESHOLD}cm/h 이내)인데 구간적분은 ${cont.dir==='up'?'상류':'하류'} ${a}m/s로 계산됨 — 방류량 ${impliedDamCms!=null?Math.round(impliedDamCms):'?'}㎥/s로 고유량 아니라서 국지 실측을 우선함(2026-08-17 부이 실측 대조로 확인). ${detail}`};
-    }
-    if(cont.dir==='up'){
-      return {signedVel:-a, absVel:a, dir:'up', dirLabel:'상류향 역류', reliable:cont.reliable,
-              src:'연속방정식(저류법)',
-              note:`밀물 역류 — ${detail}${damSurging?' ⚠ 방류 급증 동반, 오차 증가':''}`};
-    }
-    if(cont.dir==='slack'){
-      return {signedVel:0, absVel:0, dir:'slack', dirLabel:'정조(유속 최소)', reliable:cont.reliable,
-              src:'연속방정식(저류법)', note:`통과유량 ≈0 — ${detail}`};
-    }
-    return {signedVel:a, absVel:a, dir:'down', dirLabel:'하류향', reliable:cont.reliable,
-            src:'연속방정식(저류법)', note:`하류 흐름 — ${detail}`};
-  }
-
-  // 2순위(연속방정식 불가 시): 수위 변화율 기반 정조 판정 + 실측 변화율 방향 + 경험식 크기
-  //   ⚠ 이 경로는 저유량·조석지배 상황을 전제로 한 근사이며, 고유량 상황에선 부정확할 수 있음
-  if(slackState && slackState.atSlackNow){
-    return {signedVel:0, absVel:0, dir:'slack', dirLabel:'정조(유속 최소)',
-            src:'실측 변화율≈0(연속방정식 불가, 저유량 가정)',
-            note:'정조 부근 — 방향 전환 중, 곧 반대 흐름 강화 가능. ⚠ 고유량 상황이면 부정확할 수 있음'};
-  }
-  if(hqVel==null) return null;
-  const rate = rateCmHr;
-  const risingFast = rate!=null && rate >= FLOW_RATE_WEAK;
-  const fallingFast= rate!=null && rate <= -FLOW_RATE_WEAK;
-  if(risingFast && !damSurging){
-    const gateBoost = tideActive===true?0.05 : tideActive==='weak'?0.02 : 0;
-    const mag = Math.max(Math.abs(rate)/100*0.15 + gateBoost, 0.05);
-    return {signedVel:-Number(mag.toFixed(2)), absVel:Number(mag.toFixed(2)), dir:'up',
-            dirLabel:'상류향 역류', src:'경험식(미검증)',
-            note:`실측 수위 +${rate}cm/h 상승 — 밀물 유입. 방향만 신뢰, 크기는 미검증 추정`};
-  }
-  if(risingFast && damSurging){
-    return {signedVel:absHq, absVel:absHq, dir:'mixed', dirLabel:'혼합·불확실', src:'판단 보류',
-            note:`수위 상승(+${rate}cm/h) 중이나 방류 급증(+${Math.round(damRise)}㎥/s/h) 동반 — 현장 확인 필수`};
-  }
-  if(fallingFast){
-    return {signedVel:absHq, absVel:absHq, dir:'down', dirLabel:'하류향 (낙조)', src:'HQ곡선',
-            note:`실측 수위 ${rate}cm/h 하강 — 하류 흐름, 크기는 HQ곡선 참고`};
-  }
-  return {signedVel:absHq, absVel:absHq, dir:'down', dirLabel:'하류향', src:'HQ곡선',
-          note:'뚜렷한 수위 변화 없음 — 하류 흐름 추정'};
-}
-
 // 유속 단계 판정 (수색 참고용)
 function velocityLabel(vel){
   if(vel === null) return null;
@@ -500,7 +418,7 @@ const MAX_NEAREST_MIN = 40;
 const WATER_FIXED_KEY = 'wl';
 const WATER_FLOW_FIXED_KEY = 'fw';
 const DAM_FIXED_KEY = 'tototf';
-const WATER_KEYS = ['wl','WL','obswl','OBSWL','obsWl','obs_wl','wlevel','WLEVEL','waterLevel','WaterLevel','waterlevel','WATERLEVEL','swl','SWL','wlobs','WLOBS','wlv','WLV','rfwl','RFWL','fw','FW'];
+const WATER_KEYS = ['wl','WL','obswl','OBSWL','obsWl','obs_wl','wlevel','WLEVEL','waterLevel','WaterLevel','waterlevel','WATERLEVEL','swl','SWL','wlobs','WLOBS','wlv','WLV','rfwl','RFWL'];
 const DAM_KEYS = ['tototf','TOTOTF','totOutflow','totalOutflow','tot_outflow','otf','OTF','edq','EDQ','outflow','OUTFLOW','discharge','DISCHARGE','fw','FW','tdsrf','TDSRF','flow','FLOW','q','Q'];
 const TIDE_KEYS = ['tdlvHgt','tdlv_hgt','tideHeight','tideHgt','tide_hgt','tideLevel','tide_level','tphLevel','tph_level','level','obsLevel','obs_level','wl','value','fcstValue'];
 const SINGOK_KEYS     = ['swl','SWL']; // 신곡수중보 상류수위
@@ -898,7 +816,7 @@ function metricStats(rows,keys){ const stats=[]; for(const k of keys){const vals
 function isMetricExcluded(k,label,n){ const s=String(k).toLowerCase(); if(/code|cd|id|name|nm|ymdh|ymd|date|time|dt|tm|lat|lon|page|row|count|num|no|seq|min|hour|addr/.test(s))return true; if(Math.abs(n)>1000000)return true; if(label==='수위'&&/attwl|wrnwl|almwl|srswl|wlobscd|obscd|flow|out|discharge|tototf|otf/.test(s))return true; return false; }
 function metricKeyScore(k,label,min,max,count){ const s=String(k).toLowerCase(); let score=count; if(label==='수위'){if(/(^|[._])(wl|obswl|waterlevel|wlevel|swl|wlv|rfwl)([._]|$)/.test(s)||/water.*level/.test(s))score+=200; if(max>=-5&&max<=50)score+=30; if(max-min>0)score+=20;} else if(label==='방류량'){if(/tototf|otf|outflow|out_flow|discharge|edq|tdsrf|(^|[._])fw([._]|$)|flow/.test(s))score+=200; if(max>=0&&max<=100000)score+=20; if(max-min>0)score+=20;} return score; }
 function autoMetricStats(rows,label){ const bucket={}; for(const row of rows){const r=flatRow(row); for(const [k,v] of Object.entries(r)){const n=toNumber(v);if(n===null)continue;if(isMetricExcluded(k,label,n))continue;(bucket[k]||=[]).push(n);}} const stats=[]; for(const [k,vals] of Object.entries(bucket)){if(vals.length<Math.max(2,Math.ceil(rows.length*0.25)))continue;const min=Math.min(...vals),max=Math.max(...vals);stats.push({key:k,count:vals.length,min,max,first:vals[0],last:vals[vals.length-1],allZero:vals.every(v=>Math.abs(v)<1e-9),auto:true,score:metricKeyScore(k,label,min,max,vals.length)});} stats.sort((a,b)=>b.score-a.score); return stats; }
-function detectMetric(rows,keys,label){ const fixedKey=label==='수위'?WATER_FIXED_KEY:(label==='방류량'?DAM_FIXED_KEY:null); const stats=metricStats(rows,keys); let allStats=stats; const fixed=fixedKey?allStats.find(s=>String(s.key).toLowerCase()===fixedKey.toLowerCase()):null; if(fixed){log(`[${label} 고정필드]`,`${fixed.key} exists=${fixed.exists} nonblank=${fixed.nonblank} numeric=${fixed.numeric}`); if(fixed.numeric>0){const suspicious=fixed.allZero||(fixed.max!==null&&fixed.min!==null&&Math.abs(fixed.max-fixed.min)<1e-9);return{key:fixed.key,status:suspicious?'검증필요':'실측',stats:allStats,chosen:fixed,blank:false};} if(fixed.exists>0&&fixed.nonblank===0){log(`[${label} 통제소 응답 공백]`,`${fixed.key} 필드는 있으나 ${fixed.exists}행 모두 빈값`);return{key:fixed.key,status:'공백',stats:allStats,chosen:fixed,blank:true};}} if(!allStats.some(s=>s.numeric>0)){const auto=autoMetricStats(rows,label);allStats=[...allStats,...auto];log(`[${label} 자동탐지]`,`${auto.length}개`);} const numericStats=allStats.filter(s=>s.numeric>0||s.count>0); if(!numericStats.length){if(rows[0]){const f=flatRow(rows[0]);log(`[${label} 원자료 키]`,Object.keys(f).slice(0,80).join(', '));}return{key:fixedKey,status:'공백',stats:allStats,blank:true};} let chosen=numericStats.find(s=>!s.allZero&&s.max!==null&&s.min!==null&&Math.abs(s.max-s.min)>1e-9)||numericStats.find(s=>!s.allZero)||numericStats[0]; const suspicious=chosen.allZero||(chosen.max!==null&&chosen.min!==null&&Math.abs(chosen.max-chosen.min)<1e-9)||chosen.auto; log(`[${label}]`,`선택=${chosen.key} count=${chosen.count} min=${chosen.min} max=${chosen.max}${chosen.auto?' 자동탐지':''}${suspicious?' 검증필요':''}`); return{key:chosen.key,status:suspicious?'검증필요':'실측',stats:allStats,chosen,blank:false}; }
+function detectMetric(rows,keys,label){ const fixedKey=label==='수위'?WATER_FIXED_KEY:(label==='방류량'?DAM_FIXED_KEY:null); const stats=metricStats(rows,keys); let allStats=stats; const fixed=fixedKey?allStats.find(s=>String(s.key).toLowerCase()===fixedKey.toLowerCase()):null; if(fixed){log(`[${label} 고정필드]`,`${fixed.key} exists=${fixed.exists} nonblank=${fixed.nonblank} numeric=${fixed.numeric}`); if(fixed.numeric>0){const suspicious=fixed.allZero||(fixed.max!==null&&fixed.min!==null&&Math.abs(fixed.max-fixed.min)<1e-9);return{key:fixed.key,status:suspicious?'검증필요':'실측',stats:allStats,chosen:fixed,blank:false};} if(fixed.exists>0&&fixed.nonblank===0){log(`[${label} 통제소 응답 공백]`,`${fixed.key} 필드는 있으나 ${fixed.exists}행 모두 빈값`);return{key:fixed.key,status:'공백',stats:allStats,chosen:fixed,blank:true};}} if(label!=='수위'&&!allStats.some(s=>s.numeric>0)){const auto=autoMetricStats(rows,label);allStats=[...allStats,...auto];log(`[${label} 자동탐지]`,`${auto.length}개`);} const numericStats=allStats.filter(s=>s.numeric>0||s.count>0); if(!numericStats.length){if(rows[0]){const f=flatRow(rows[0]);log(`[${label} 원자료 키]`,Object.keys(f).slice(0,80).join(', '));}return{key:fixedKey,status:'공백',stats:allStats,blank:true};} let chosen=numericStats.find(s=>!s.allZero&&s.max!==null&&s.min!==null&&Math.abs(s.max-s.min)>1e-9)||numericStats.find(s=>!s.allZero)||numericStats[0]; const suspicious=chosen.allZero||(chosen.max!==null&&chosen.min!==null&&Math.abs(chosen.max-chosen.min)<1e-9)||chosen.auto; log(`[${label}]`,`선택=${chosen.key} count=${chosen.count} min=${chosen.min} max=${chosen.max}${chosen.auto?' 자동탐지':''}${suspicious?' 검증필요':''}`); return{key:chosen.key,status:suspicious?'검증필요':'실측',stats:allStats,chosen,blank:false}; }
 function sampleRow(row,keys){ const f=flatRow(row);const out={};const baseKeys=['ymdhm','obsymdhm','ymdh','obstm','obsTime','tm','date','time',...keys];for(const k of baseKeys){if(Object.prototype.hasOwnProperty.call(f,k))out[k]=f[k];}if(Object.keys(out).length===0){for(const k of Object.keys(f).slice(0,20))out[k]=f[k];}return out; }
 
 // ── nearest / trend ──────────────────────────────────────────
@@ -1025,10 +943,15 @@ function tideAt(rows,target,offsetMin=0){
   const items=[];
   for(const r of rows){const t=parseObsTime(r);const h=val(r,TIDE_KEYS);if(t&&h!==null)items.push({time:t,value:h,row:r});}
   items.sort((a,b)=>a.time-b.time);
-  if(!items.length) return null;
+  if(items.length<2 || shifted<items[0].time || shifted>items.at(-1).time) return null;
+  const maxGap=15*60000; // 10분 조위 예보: 결측을 가로질러 기울기를 만들지 않음
+  const right=items.findIndex(x=>x.time>=shifted);
+  if(right>0 && items[right].time-items[right-1].time>maxGap) return null;
   let best=null,bestDiff=Infinity,bestIdx=-1;
   items.forEach((it,i)=>{const d=Math.abs(it.time-shifted);if(d<bestDiff){best=it;bestDiff=d;bestIdx=i;}});
-  const prev=items[Math.max(0,bestIdx-1)];
+  if(bestIdx<1 || bestDiff>maxGap/2) return null;
+  const prev=items[bestIdx-1];
+  if(best.time-prev.time<=0 || best.time-prev.time>maxGap) return null;
   const delta=prev?Number((best.value-prev.value).toFixed(1)):null;
   const hours=prev?Math.max((best.time-prev.time)/3600000,1/60):null;
   const rateCmHr=(delta!==null&&hours)?Number((delta/hours).toFixed(1)):null;
@@ -1038,9 +961,9 @@ function tideAt(rows,target,offsetMin=0){
   const standingWave=standingWavePhase(prevTurn,nextTurn,shifted);
   return{best,prev,diffMin:Math.round(bestDiff/60000),delta,rateCmHr,phase,count:items.length,shifted,nextTurn,prevTurn,standingWave};
 }
-function findNextTurn(items,idx){ if(idx<1||idx>=items.length-2)return null; let prevSign=Math.sign(items[idx].value-items[idx-1].value); for(let i=idx+1;i<items.length-1;i++){const sign=Math.sign(items[i+1].value-items[i].value);if(prevSign!==0&&sign!==0&&sign!==prevSign){const type=prevSign>0?'만조':'간조';return{type,time:items[i].time,value:items[i].value};}if(sign!==0)prevSign=sign;} return null; }
+function findNextTurn(items,idx){ if(idx<1||idx>=items.length-2)return null; let prevSign=Math.sign(items[idx].value-items[idx-1].value); for(let i=idx+1;i<items.length-1;i++){if(items[i+1].time-items[i].time>15*60000)return null; const sign=Math.sign(items[i+1].value-items[i].value);if(prevSign!==0&&sign!==0&&sign!==prevSign){const type=prevSign>0?'만조':'간조';return{type,time:items[i].time,value:items[i].value};}if(sign!==0)prevSign=sign;} return null; }
 // ★ 2026-08-21 신규: findNextTurn의 대칭 버전 — idx 이전(과거)에서 가장 가까운 전환점을 찾음.
-function findPrevTurn(items,idx){ if(idx<2||idx>=items.length)return null; let nextSign=Math.sign(items[idx].value-items[idx-1].value); for(let i=idx-1;i>0;i--){const sign=Math.sign(items[i].value-items[i-1].value);if(nextSign!==0&&sign!==0&&sign!==nextSign){const type=nextSign>0?'간조':'만조';return{type,time:items[i].time,value:items[i].value};}if(sign!==0)nextSign=sign;} return null; }
+function findPrevTurn(items,idx){ if(idx<2||idx>=items.length)return null; let nextSign=Math.sign(items[idx].value-items[idx-1].value); for(let i=idx-1;i>0;i--){if(items[i].time-items[i-1].time>15*60000)return null; const sign=Math.sign(items[i].value-items[i-1].value);if(nextSign!==0&&sign!==0&&sign!==nextSign){const type=nextSign>0?'간조':'만조';return{type,time:items[i].time,value:items[i].value};}if(sign!==0)nextSign=sign;} return null; }
 
 // ★ 2026-08-21 신규: 정재파(폐쇄형 하천 구간) 가설 기반 "전환시점 근접도" 계산
 // ─────────────────────────────────────────────────────────────
@@ -1053,6 +976,30 @@ function findPrevTurn(items,idx){ if(idx<2||idx>=items.length)return null; let n
 //   1=다음전환)을 만들고 cos(위상·π)의 절대값으로 "전환 근접도"를 구함 — 그 물때(사리/조금)의
 //   실제 주기 길이에 자동으로 맞춰지므로 고정 시간창보다 정확함.
 // [한계] 가설 단계, 부이 실측으로 아직 검증 안 됨 — 방향 판정 자체는 안 바꾸고 경고 문구만 추가.
+function bridgeTideSample(rows,t,b){
+  const offset=b.offset||0, low=offsetForTideType(b,'간조');
+  const primary=tideAt(rows,t,offset);
+  if(!primary) return {sample:null,reason:'조위 예보 자료 없음'};
+  if(low===offset) return {sample:primary,reason:null};
+  const alternate=tideAt(rows,t,low);
+  if(!alternate) return {sample:null,reason:'보정 구간 자료 부족'};
+  if(primary.phase!==alternate.phase) return {sample:null,reason:'보정 불일치 · 위상 판단 보류'};
+  return {sample:primary.phase.includes('썰물')?{...alternate,offsetUsed:'간조보정'}:primary,reason:null};
+}
+function usableObservation(p){ return !!p && !p.stale && !p.isEstimate && Number.isFinite(p.value); }
+function pairedBoValues(rows,time){
+  const swl=nearest(rows,time,SINGOK_KEYS,60), owl=nearest(rows,time,SINGOK_OWL_KEYS,60);
+  return usableObservation(swl)&&usableObservation(owl)&&+swl.time===+owl.time?{swl,owl}:null;
+}
+function reviewedFlowEstimate(cont,eligible,forecast=false){
+  if(!eligible||!cont||cont.reliable!==true||cont.method!=='관측소 실측 구간적분'||
+     !['up','down'].includes(cont.dir)||!Number.isFinite(cont.vel)) return null;
+  const up=cont.dir==='up';
+  if((up&&cont.vel>=0)||(!up&&cont.vel<=0))return null;
+  return {dir:cont.dir,signedVel:cont.vel,absVel:Math.abs(cont.vel),reliable:true,
+    dirLabel:up?'상류향 추정':'하류향 추정',src:forecast?'조위 예보 기반 모델':'연속방정식 모델 추정',
+    note:'현장 유향 직접 관측 아님'};
+}
 function standingWavePhase(prevTurn,nextTurn,now){
   if(!prevTurn||!nextTurn) return null;
   const total=nextTurn.time-prevTurn.time;
@@ -1082,8 +1029,10 @@ function standingWaveWarnText(tide){
 function buildTideTable(b, currentState, futureTideRows, hours=12, stepMin=60){
   if(!b || !b.tide) return null; // 조석 제외 구간(잠실보 상류)은 물때표 의미 없음
   if(!futureTideRows || !futureTideRows.length) return null;
-  const damCms = currentState?.damImpact?.value ?? null;
-  const wlNow  = currentState?.water?.value ?? null;
+  const damCms=usableObservation(currentState?.damImpact)?currentState.damImpact.value:null;
+  const wlNow=usableObservation(currentState?.water)?currentState.water.value:null;
+  const canEstimate=damCms!==null&&wlNow!==null&&currentState.tideActive!=null&&
+    currentState.time instanceof Date&&Math.abs(Date.now()-currentState.time.getTime())<=40*60000;
   const damping = stationAmplitudeDamping(b.code);
   // ★ 2026-08-17: 물때표는 그동안 "관측소 실측 없이 단일근사만" 썼는데, 대상 교량이
   // 15km 넘게 떨어져 있으면(예: 성산대교 20.5km) 미래 예측 전 구간이 무조건 신뢰불가로
@@ -1092,39 +1041,31 @@ function buildTideTable(b, currentState, futureTideRows, hours=12, stepMin=60){
   // 앵커)을 미래 예측에도 쓸 수 있음.
   const stationDamping = CONT_STATIONS.map(st=>{
     const repB = BRIDGES.find(bb=>bb.bridge===st.repBridge);
-    return {code:st.code, distKm:st.distKm, offset:repB?.offset??0, damp:stationAmplitudeDamping(st.code)};
+    return {distKm:st.distKm, bridge:repB, damp:stationAmplitudeDamping(st.code)};
   });
   const now = new Date();
   const n = Math.max(1, Math.floor(hours*60/stepMin));
   const rows=[];
   for(let i=0;i<=n;i++){
     const t = new Date(now.getTime() + i*stepMin*60000);
-    let ta = tideAt(futureTideRows, t, b.offset||0);
-    if(ta && ta.phase && ta.phase.includes('썰물')){
-      const lowOffset = offsetForTideType(b,'간조');
-      if(lowOffset !== (b.offset||0)){
-        const taLow = tideAt(futureTideRows, t, lowOffset);
-        if(taLow) ta = taLow;
-      }
-    }
+    const {sample:ta,reason} = bridgeTideSample(futureTideRows,t,b);
     const rawRateCmHr = ta?.rateCmHr ?? null;
     // ★ 2026-08-11: 인천 조위 기울기를 그대로 쓰지 않고, 실측 감쇠비(있으면) 적용
     const rateCmHr = (rawRateCmHr!=null && damping.ratio!=null) ? Number((rawRateCmHr*damping.ratio).toFixed(2)) : rawRateCmHr;
     // 다른 실측 관측소들의 같은 시각 합성 변화율 (각자 offset+감쇠비 적용)
     const stationRates = stationDamping.map(sd=>{
-      const taS = tideAt(futureTideRows, t, sd.offset);
+      const taS=sd.bridge?bridgeTideSample(futureTideRows,t,sd.bridge).sample:null;
       const rawS = taS?.rateCmHr ?? null;
-      if(rawS==null) return null;
-      const rS = sd.damp.ratio!=null ? rawS*sd.damp.ratio : rawS;
+      if(rawS==null||sd.damp.ratio==null) return null;
+      const rS=rawS*sd.damp.ratio;
       return {distKm:sd.distKm, rateCmHr:rS};
     }).filter(Boolean);
     let cont=null, flowDir=null;
-    if(rateCmHr!=null && damCms!=null && wlNow!=null){
-      cont = calcContinuityVelocity(b, wlNow, rateCmHr, damCms, stationRates.length?stationRates:null);
-      const slackState = { atSlackNow: Math.abs(rateCmHr) < SLACK_RATE_THRESHOLD };
-      flowDir = applyReverseFlow(null, true, rateCmHr, slackState, null, cont);
+    if(rateCmHr!=null&&canEstimate&&damping.ratio!=null&&stationRates.length>=2){
+      cont=calcContinuityVelocity(b,wlNow,rateCmHr,damCms,stationRates);
+      flowDir=reviewedFlowEstimate(cont,true,true);
     }
-    rows.push({ t, phase: ta?.phase ?? '?', tideVal: ta?.best?.value ?? null, rateCmHr, flowDir });
+    rows.push({ t, phase: ta?.phase ?? '?', tideVal: ta?.best?.value ?? null, rateCmHr, flowDir, reason });
   }
   rows.damping = damping; // 배너 표시용
   return rows;
@@ -1153,14 +1094,7 @@ function buildIncidentTideTable(b, centerTime, tideRows, damRows, waterRows, wat
   const rows=[];
   for(let i=0;i<=n;i++){
     const t = new Date(startT.getTime() + i*stepMin*60000);
-    let ta = tideAt(tideRows, t, b.offset||0);
-    if(ta && ta.phase && ta.phase.includes('썰물')){
-      const lowOffset = offsetForTideType(b,'간조');
-      if(lowOffset !== (b.offset||0)){
-        const taLow = tideAt(tideRows, t, lowOffset);
-        if(taLow) ta = taLow;
-      }
-    }
+    const {sample:ta,reason} = bridgeTideSample(tideRows,t,b);
     const rawRateCmHr = ta?.rateCmHr ?? null;
     const rateCmHr = (rawRateCmHr!=null && damping.ratio!=null) ? Number((rawRateCmHr*damping.ratio).toFixed(2)) : rawRateCmHr;
 
@@ -1168,16 +1102,10 @@ function buildIncidentTideTable(b, centerTime, tideRows, damRows, waterRows, wat
     const damImpactTime = new Date(t.getTime()-(b.releaseLag||0)*60000);
     const damPt = nearest(damRows, damImpactTime, damKeys, 90);
     const waterPt = nearest(waterRows, t, waterKeys, MAX_NEAREST_MIN);
-    const damCms = damPt?.value ?? null;
-    const wlNow = waterPt?.value ?? null;
-
-    let cont=null, flowDir=null;
-    if(rateCmHr!=null && damCms!=null && wlNow!=null){
-      cont = calcContinuityVelocity(b, wlNow, rateCmHr, damCms, null);
-      const slackState = { atSlackNow: Math.abs(rateCmHr) < SLACK_RATE_THRESHOLD };
-      flowDir = applyReverseFlow(null, true, rateCmHr, slackState, null, cont);
-    }
-    rows.push({ t, phase: ta?.phase ?? '?', tideVal: ta?.best?.value ?? null, rateCmHr, flowDir, damCms, wlNow });
+    const damCms=usableObservation(damPt)?damPt.value:null;
+    const wlNow=usableObservation(waterPt)?waterPt.value:null;
+    // 이 표에는 다중 관측소 입력이나 직접 유향 관측이 없다.
+    rows.push({t,phase:ta?.phase??'?',tideVal:ta?.best?.value??null,rateCmHr,flowDir:null,damCms,wlNow,reason});
   }
   rows.damping = damping;
   return rows;
@@ -1190,13 +1118,13 @@ function renderTideTableRows(rows, offsetMin, bridgeName){
   // → 두 값을 배지(인천/교량)로 명확히 분리해서 한 줄씩 나란히 표시.
   const trs = rows.map(r=>{
     const timeTxt = mdhhmm(r.t);
-    const tideTxt = r.tideVal!=null ? `${r.phase} (${r.tideVal.toFixed(0)}cm)` : '조회 실패';
-    let dirTxt='자료 없음', dirColor='var(--muted)';
+    const tideTxt = r.tideVal!=null ? `${r.phase} (${r.tideVal.toFixed(0)}cm)` : (r.reason||'조위 예보 자료 없음');
+    let dirTxt='유향 판단 보류', dirColor='var(--muted)';
     if(r.flowDir){
       const unreliable = r.flowDir.reliable===false;
       if(r.flowDir.dir==='slack'){ dirTxt='⏸ 정조'; dirColor='#0ea56b'; }
-      else if(r.flowDir.dir==='up'){ dirTxt=`↑상류 ${r.flowDir.absVel.toFixed(2)}m/s`; dirColor='#3b82f6'; }
-      else if(r.flowDir.dir==='down'){ dirTxt=`↓하류 ${r.flowDir.absVel.toFixed(2)}m/s`; dirColor='#f59e0b'; }
+      else if(r.flowDir.dir==='up'){ dirTxt=`↑ 상류향 추정 ${r.flowDir.absVel.toFixed(2)}m/s`; dirColor='#3b82f6'; }
+      else if(r.flowDir.dir==='down'){ dirTxt=`↓ 하류향 추정 ${r.flowDir.absVel.toFixed(2)}m/s`; dirColor='#f59e0b'; }
       else { dirTxt='혼합/불확실'; dirColor='#b7791f'; }
       // ★ 2026-08-02 수정: 원거리(잠실보 15km 초과) 구간 근사는 신뢰도 낮음 플래그가
       // 있었는데 여기까지 전달이 안 돼서, 행주대교(29km) 등에서 7~8m/s 같은 비현실적
@@ -1224,8 +1152,8 @@ function renderTideTableRows(rows, offsetMin, bridgeName){
   }).join('');
   return `<div>
     <div style="font-size:11px;color:var(--muted);margin-bottom:6px;line-height:1.5">
-      <span style="color:#7dd3fc;font-weight:700">인천</span> = 인천 조위 예보 원본(${bridgeName||'교량'} 도달시차 ${offsetMin}분 적용, 신뢰도 높음, 진폭은 인천 기준 그대로) ·
-      <span style="color:#fbbf24;font-weight:700">교량</span> = 위 인천값에 이 교량의 실측 감쇠비까지 반영한 <b>실제 예상 방향·유속</b>(참고용)
+      <span style="color:#7dd3fc;font-weight:700">인천</span> = 인천 조위 예보 원본(${bridgeName||'교량'} 기본 시차 ${offsetMin}분 적용, 진폭은 인천 기준) ·
+      <span style="color:#fbbf24;font-weight:700">교량</span> = <b>모델 유향 추정 또는 판단 보류</b> · 인천 조위는 교량의 유향 실측값이 아닙니다
     </div>
     ${trs}
   </div>`;
@@ -1248,14 +1176,14 @@ async function renderTideTable(){
     const damping = rows.damping || {ratio:null, n:0};
     const dampingTxt = damping.ratio!=null
       ? `조석 진폭 감쇠비 ${damping.ratio}(실측 ${damping.n}건 기반) 적용됨 — 인천 조위 기울기를 그대로 안 쓰고 이 교량 실측 반응 비율로 낮춤.`
-      : `⚠ 조석 진폭 감쇠비 미적용(조석 시차 로그 표본 ${damping.n}건, 4건 미만) — 인천 조위 기울기를 그대로 써서 <b>유속이 과대추정될 수 있음</b>. 조회를 계속하면 표본이 쌓여 자동 적용됩니다.`;
+      : `조석 진폭 감쇠비 자료 부족 — 이 경우 교량 유향은 판단 보류합니다.`;
     el.innerHTML = `
       <div style="background:#1a1405;border:1px solid #b7791f;border-radius:8px;padding:10px;margin-bottom:8px;font-size:12px;line-height:1.6">
         📍 <b>${b.bridge}</b> 기준 물때표<br>
         ⚠ <b>가정 기반 예측입니다</b> — 팔당댐 방류량을 지금 값(${damCms!=null?Math.round(damCms)+'㎥/s':'조회 안됨'})으로
         고정한 채, 인천 조석 예보(KHOA)에 ${b.bridge} offset(${b.offset||0}분)만 더해 추정한 표입니다.<br>
         ${dampingTxt}<br>
-        <b>조석 시각(고조·저조)</b>은 신뢰도가 비교적 높지만, <b>방향·유속</b>은 방류량이 실제로 바뀌면
+        <b>교량 고·저수위 시각과 방향·유속</b>은 추정이며, 방류량이 실제로 바뀌면
         바로 틀려지는 참고용 수치입니다 — 절대 단독 판단 근거로 쓰지 마세요.
       </div>
       ${renderTideTableRows(rows, b.offset||0, b.bridge)}
@@ -1279,19 +1207,11 @@ async function renderIncidentTideTable(){
   try{
     const rows = buildIncidentTideTable(b, incident, tideRows, damRows, waterRows, waterMetric, damMetric, 1, 1, 10);
     if(!rows){ el.innerHTML='<p class="muted small">투신시점 물때표를 만들 수 없습니다 (조석 조회 실패 또는 조회 이력 없음).</p>'; return; }
-    const damping = rows.damping || {ratio:null, n:0};
-    const dampingTxt = damping.ratio!=null
-      ? `조석 진폭 감쇠비 ${damping.ratio}(실측 ${damping.n}건 기반) 적용됨.`
-      : `⚠ 조석 진폭 감쇠비 미적용(표본 ${damping.n}건, 4건 미만) — 유속이 과대추정될 수 있음.`;
     el.innerHTML = `
       <div style="background:#0a1f14;border:1px solid #1f9d5c;border-radius:8px;padding:10px;margin-bottom:8px;font-size:12px;line-height:1.6">
         📍 <b>${b.bridge}</b> · 투신시점(${mdhhmm(incident)}) 전후 1시간 물때표<br>
-        ✅ <b>실측 기반입니다</b> — 이미 지나간 시각이라 조석·방류량(${b.releaseLag||0}분 지연 보정)·수위를
-        각 10분마다 그때그때 실제 관측값으로 조회했습니다. 미래 물때표처럼 "방류량을 한 값으로 고정"하는
-        가정이 없습니다.<br>
-        ${dampingTxt}<br>
-        <b>방향·유속은 여전히 참고판정</b>(연속방정식 근사)입니다 — 실측 유속계 값이 아니며, 정재파
-        가능성 등 방법론적 한계는 실시간 조회와 동일하게 남아있습니다.
+        수위·방류량은 관측값이며, 조위는 인천 예보에 시차를 적용한 값입니다.<br>
+        <b>현장 유향·유속을 직접 관측한 자료가 없어 교량 방향은 판단 보류</b>로 표시합니다.
       </div>
       ${renderTideTableRows(rows, b.offset||0, b.bridge)}
     `;
@@ -1894,17 +1814,10 @@ function makePointState(label,b,time,waterRows,damRows,tideRows,waterMetric,damM
   const singokDiff = (singokSwlAtTime!==null && singokOwlAtTime!==null)
     ? (singokOwlAtTime - singokSwlAtTime).toFixed(2) : null;
   let tide=null;
-  // 강한 영향 또는 약한 영향이면 조석 데이터 적용
-  if((tideActive===true || tideActive==='weak') && tideRows.length){
-    tide=tideAt(tideRows,time,b.offset||0);
-    // ★ 2026-07-24: 썰물(간조 접근) 구간이면 간조용 offset으로 재조회 — 위 STATION_LOWTIDE_DELTA 참고
-    if(tide && tide.phase && tide.phase.includes('썰물')){
-      const lowOffset = offsetForTideType(b,'간조');
-      if(lowOffset !== (b.offset||0)){
-        const tideLow = tideAt(tideRows,time,lowOffset);
-        if(tideLow){ tideLow.offsetUsed='간조보정'; tide = tideLow; }
-      }
-    }
+  let tideReason=null;
+  if(tideActive===true || tideActive==='weak'){
+    const r=bridgeTideSample(tideRows,time,b);
+    tide=r.sample; tideReason=r.reason;
   }
   let tideStatusNote;
   if(!b.tide){
@@ -1919,6 +1832,7 @@ function makePointState(label,b,time,waterRows,damRows,tideRows,waterMetric,damM
     tideStatusNote = `⬇ 신곡수중보 정상 하류 흐름 (owl-swl=${singokDiff}m) → 조석 영향 미미`;
   }
 
+  if(tideReason) tideStatusNote += ' · '+tideReason;
   // 수위 우선순위
   let waterSource='none';
   if(water&&!water.stale){
@@ -1954,26 +1868,26 @@ function makePointState(label,b,time,waterRows,damRows,tideRows,waterMetric,damM
         const rows=contStationRows[st.code];
         if(!rows?.length) return null;
         const t=trend(rows,time,WATER_KEYS,20);
-        const r=rateCmHrOf(t);
+        const r=t&&!t.anchoredToLatest?rateCmHrOf(t):null;
         return r==null?null:{distKm:st.distKm, rateCmHr:r};
       }).filter(Boolean);
       if(!stationRates.length) stationRates=null;
     }
     cont=calcContinuityVelocity(b, water?.value ?? null, rateCmHrForFlow, damImpact?.value ?? null, stationRates);
-    const wPts=rowsToPoints(waterRows, waterKeys);
-    slack=calcSlackWater(wPts, time, rateCmHrForFlow);
-    flowDir=applyReverseFlow(velocity, tideActive, rateCmHrForFlow, slack, damTrend?.delta ?? null, cont);
+    const eligible=usableObservation(water)&&usableObservation(damImpact)&&
+      wTrendShort&&!wTrendShort.anchoredToLatest&&tideActive!=null&&!tideReason&&
+      stationRates?.length>=2;
+    flowDir=reviewedFlowEstimate(cont,eligible);
   }
-
   const direction=directionLabel(b,wTrendShort,damImpact,tide,tideActive,damTrend,wTrend,flowDir);
-  const speed=velInfo ? velInfo.label : speedLabel(wTrend,damImpact,tide);
+  const speed=flowDir?'모델 추정 · 현장 유향 미검증':'현장 유향 자료 없음';
 
   const notes=[];
   if(wTrend) notes.push(`수위 1시간 ${wTrend.delta>0?'+':''}${wTrend.delta}m`); else notes.push(waterMetric?.blank?'통제소 수위 응답 공백':'수위 변화 계산불가');
   if(damImpact) notes.push(`팔당 ${b.releaseLag}분 보정 ${damImpact.value.toFixed(1)}㎥/s`); else notes.push(damMetric?.blank?'통제소 방류 응답 공백':'방류량 보정값 없음');
   notes.push(tideStatusNote);
   if(waterSource==='estimated') notes.push('⚠ 수위 실측값 없음 → 계산값(추정)으로 대체');
-  return{label,time,water,waterFlow,wTrend,wTrendShort,damImpact,damImpactTime,damTrend,tide,tideActive,tideStatusNote,direction,speed,notes,waterSource,velocity,velInfo,velSource,velQ,slack,flowDir,cont};
+  return{label,time,water,waterFlow,wTrend,wTrendShort,damImpact,damImpactTime,damTrend,tide,tideActive,tideStatusNote,direction,speed,notes,waterSource,velocity:flowDir?.absVel??null,velInfo:flowDir?{label:'모델 추정'}:null,velSource:flowDir?.src??null,velQ:flowDir?cont?.Q??null:null,slack,flowDir,cont};
 }
 
 // ── 방향/속도 판정 ───────────────────────────────────────────
@@ -1990,27 +1904,8 @@ function rateCmHrOf(t){
 // 따라서 역류가 실측된 경우 HQ 유속을 무효 처리하고 역류 추정치를 쓴다.
 function effectiveVelocity(state){
   const f=state.flowDir;
-  const hq=state.velocity;
-  if(!f) return {value:hq, label:state.velInfo?.label??'', source:state.velSource??'', dir:'down', invalid:false};
-
-  const byCont = f.src && f.src.includes('연속방정식');
-  if(f.dir==='slack'){
-    return {value:0, label:'정조(유속 최소)', source:f.src||'실측 변화율 ≈0', dir:'slack', invalid:false,
-            note:f.note||'정조 부근 — 곧 반대 방향 흐름 강화 가능'};
-  }
-  if(f.dir==='up'){
-    return {value:f.absVel, signed:f.signedVel, label:'상류향 역류',
-            source:f.src||'추정', dir:'up', invalid:!byCont || f.reliable===false,
-            note:`${f.note||''}${hq!=null?` · HQ곡선 원값 ${hq.toFixed(2)}m/s는 조석 역류 구간에서 무효라 제외`:''}`};
-  }
-  if(f.dir==='mixed'){
-    return {value:hq, label:'불확실', source:f.src||'', dir:'mixed', invalid:true, note:f.note};
-  }
-  // 하류: 연속방정식이 있으면 그 값을 우선
-  if(byCont){
-    return {value:f.absVel, label:velocityLabel(f.absVel)?.label??'', source:f.src, dir:'down', invalid:f.reliable===false, note:f.note};
-  }
-  return {value:hq, label:state.velInfo?.label??'', source:state.velSource??'', dir:'down', invalid:false};
+  if(!f) return {value:null,label:'판단 보류',source:'현장 유향 자료 없음',dir:'mixed',invalid:true};
+  return {value:f.absVel,label:'모델 추정',source:f.src,dir:f.dir,invalid:true,note:f.note};
 }
 
 // ── 물 방향 판정 (실측 우선) ─────────────────────────────────
@@ -2033,56 +1928,11 @@ function flowStrengthLabel(absRate){
 }
 
 function directionLabel(b,wTrendShort,damImpact,tide,tideActive,damTrend,wTrendLong,flowDir){
-  const damHigh=damImpact?.value!=null&&damImpact.value>=1000;
-  // 비조석 구간: 기존 로직 유지 (조석 무의미)
-  if(!b.tide) return damHigh?'방류 영향 하류방향 우세 가능':'조석 제외 · 자연 하류 흐름 가능';
-
-  const rate = rateCmHrOf(wTrendShort); // cm/h
-  const rateLong = rateCmHrOf(wTrendLong);
-  const damRise = damTrend && damTrend.delta!=null ? damTrend.delta : null;
-  const damSurging = damRise!==null && damRise >= 100;
-
-  // 감속 여부(정조 임박)는 '방향'이 아니라 '수식어'로만 쓴다.
-  // 물이 느려지는 중이어도 아직 흐르고 있으면 방향은 그대로다.
-  const decelerating = rate!=null && rateLong!=null
-                     && Math.abs(rateLong)>=FLOW_RATE_WEAK
-                     && Math.sign(rate)===Math.sign(rateLong)
-                     && Math.abs(rate) < Math.abs(rateLong)*0.5;
-  const turnSoon = decelerating ? ' · ⏳ 전환 임박(둔화 중)' : '';
-  const rateTxt = rate!=null ? `실측 ${rate>0?'+':''}${rate}cm/h` : '변화율 자료 없음';
-
-  // ★ 1순위: 연속방정식(질량보존) 결과를 방향의 단일 근거로 사용
-  //   ('참고 유속' 카드와 반드시 같은 결론이 나오도록 통일)
-  if(flowDir && flowDir.src && flowDir.src.includes('연속방정식')){
-    if(flowDir.dir==='up')
-      return `⬆ 물이 들어오는 중 · 상류향 역류 ${flowDir.absVel.toFixed(2)}m/s (${rateTxt})${turnSoon}`;
-    if(flowDir.dir==='down')
-      return `⬇ 물이 나가는 중 · 하류향 ${flowDir.absVel.toFixed(2)}m/s (${rateTxt})${turnSoon}`;
-    if(flowDir.dir==='slack')
-      return `⏸ 정조 — 통과유량 ≈0 (${rateTxt})${standingWaveWarnText(tide)}`;
-    if(flowDir.dir==='mixed')
-      return `혼합·불확실 — 수위 상승과 방류 급증 동반 (${rateTxt}) · 현장 확인 필수`;
-  }
-
-  // 2순위: 실측 변화율 부호
-  if(rate!==null){
-    const abs=Math.abs(rate);
-    if(abs < FLOW_RATE_SLACK) return `⏸ 정체·정조 부근 (${rateTxt})${standingWaveWarnText(tide)}`;
-    if(rate > 0){
-      if(damSurging)
-        return `수위 ${flowStrengthLabel(abs)} 상승 (${rateTxt}) · 방류 급증(+${Math.round(damRise)}㎥/s/h) — 역류 여부 불확실`;
-      return `⬆ 물이 ${flowStrengthLabel(abs)} 들어오는 중 (${rateTxt} · 밀물 유입/역류)${turnSoon}`;
-    }
-    return `⬇ 물이 ${flowStrengthLabel(abs)} 나가는 중 (${rateTxt} · 하류 흐름)${turnSoon}`;
-  }
-
-  // 2순위(실측 없을 때만): 기존 조석 위상 기반 추정
-  if(tideActive===null) return damHigh?'방류 영향 하류방향 가능 (신곡수중보 수위 미확인)':'신곡수중보 수위 미확인 · 조석 전파 여부 판단 불가';
-  if(!tideActive) return damHigh?'방류 영향 하류방향 우세 가능 (조석 차단)':'조석 차단 (신곡수중보 낮음) · 자연 하류 흐름 가능';
-  if(!tide) return damHigh?'방류 영향 하류방향 가능':'조석 전파 중 · 조위 자료 없음';
-  if(tide.phase.includes('밀물')) return damHigh?'밀물 유입 + 방류 하류방향 충돌 가능 (추정·인천 기준)':'물이 들어오는 영향 가능 (추정·인천 기준)';
-  if(tide.phase.includes('썰물')) return '물이 나가는 영향 가능 (추정·인천 기준)';
-  return damHigh?'정체권 + 방류 하류방향 가능':'정체·혼합 가능';
+  if(!b.tide) return '조석 제외 · 현장 유향 미확인';
+  const rate=rateCmHrOf(wTrendShort);
+  const obs=Number.isFinite(rate)?' · 관측소 수위 변화 '+(rate>0?'+':'')+rate+'cm/h':'';
+  if(!flowDir) return '유향 판단 보류'+obs;
+  return (flowDir.dir==='up'?'↑ ':'↓ ')+flowDir.dirLabel+' (모델)'+obs;
 }
 function speedLabel(wTrend,damImpact,tide){
   const wd=wTrend?.delta??null; const dam=damImpact?.value??null; const tr=Math.abs(tide?.rateCmHr??0);
@@ -2130,8 +1980,8 @@ function fmtTidePoint(b,t,tideActive){
   let turn='';
   if(t.nextTurn){const turnOffset=offsetForTideType(b,t.nextTurn.type);const bridgeTurn=new Date(t.nextTurn.time.getTime()+turnOffset*60000);turn=` · 다음 ${t.nextTurn.type} 교량 도달추정 ${hhmm(bridgeTurn)} (인천 실제 ${hhmm(t.nextTurn.time)}, ${t.nextTurn.value.toFixed(1)}cm)`;}
   const rate=t.rateCmHr!==null?` · 변화율 ${t.rateCmHr>0?'+':''}${t.rateCmHr}cm/h`:'';
-  const baseTxt=bridgeBestTime?`인천 관측 ${pretty(t.best.time)} + ${offset}분${t.offsetUsed==='간조보정'?'(간조보정)':''} 보정 = 교량기준 ${pretty(bridgeBestTime)}`:`인천기준 ${t.shifted?pretty(t.shifted):''}`;
-  return `${t.phase} · 인천 조위 ${t.best.value.toFixed(1)}cm · ${baseTxt}${rate}${turn}`;
+  const baseTxt=bridgeBestTime?`인천 예보 ${pretty(t.best.time)} + ${offset}분${t.offsetUsed==='간조보정'?'(간조보정)':''} 보정 = 교량기준 ${pretty(bridgeBestTime)}`:`인천기준 ${t.shifted?pretty(t.shifted):''}`;
+  return `시차 적용 인천 예보: ${t.phase} · 인천 조위 ${t.best.value.toFixed(1)}cm · ${baseTxt}${rate}${turn}`;
 }
 
 // ── 물때 표시 ────────────────────────────────────────────────
@@ -2268,7 +2118,7 @@ function renderDataFirstPanel(b=null,incidentState=null,currentState=null,q={}){
         <span>조회</span><span>${currentState.velocity!==null?`<strong>${currentState.velocity.toFixed(2)}m/s (${(currentState.velocity*3.6).toFixed(1)}km/h)</strong> · ${currentState.velInfo?.label||''} · Q=${currentState.velQ?.toFixed(0)||'?'}㎥/s`:'자료 없음'}</span>
         ${flowDirRow(currentState)}
         <span>출처</span><span><small>${incidentState.velSource||'fw·HQ 데이터 없음'} · 단면적 추정치 포함</small></span>
-        <span>⚠ 주의</span><span><small style="color:#e05252;font-weight:700">미검증 추정치 — 강폭·수심·형상계수 근사가 곱해진 값. 방향은 참고할 수 있으나 숫자(m/s, km/h)는 판단 근거로 쓰지 말 것.</small></span>
+        <span>⚠ 주의</span><span><small style="color:#e05252;font-weight:700">미검증 추정치 — 강폭·수심·형상계수 근사가 곱해진 값. 직접 관측한 유향·유속이 아니며 숫자(m/s, km/h)는 판단 근거로 쓰지 말 것.</small></span>
       </div>
     </div>${slackCardHtml(currentState)}`;
 }
@@ -2676,15 +2526,8 @@ function renderDecisionCard(b, currentState, incidentState, results, tideRows, s
     const f = currentState.flowDir;
     // ★ 방향은 flowDir(연속방정식)을 단일 근거로 사용 — 문자열 매칭 금지
     //   ('정조 임박'을 '정조'로 오인 표시하던 문제 방지: 임박은 아직 흐르는 중)
-    let kind;
-    if(f) kind = f.dir;                                   // up/down/slack/mixed
-    else if(dir.includes('정조 부근')||dir.includes('정체')) kind='slack';
-    else if(dir.includes('나가')||dir.includes('하류')) kind='down';
-    else if(dir.includes('들어오')||dir.includes('역류')||dir.includes('밀물')) kind='up';
-    else kind='mixed';
-    const turnSoon = dir.includes('전환 임박');
-    const label = kind==='slack'?'⏸ 정조' : kind==='down'?'↓ 하류' : kind==='up'?'↑ 상류' : '— 혼합';
-    dirEl.textContent = label + (turnSoon&&kind!=='slack'?' (전환 임박)':'');
+    const kind=f?.dir??'mixed';
+    dirEl.textContent=kind==='down'?'↓ 하류향 추정':kind==='up'?'↑ 상류향 추정':'— 유향 판단 보류';
     dirEl.className   = 'dc-value '+(kind==='slack'?'color-green':kind==='down'?'color-orange':kind==='up'?'color-blue':'color-muted');
     if(dirSub) dirSub.textContent = dir;
   }
@@ -2705,7 +2548,7 @@ function renderDecisionCard(b, currentState, incidentState, results, tideRows, s
       const signTxt = ev.dir==='up'?`(−${v.toFixed(2)}m/s 상류)`:`(${v.toFixed(2)}m/s)`;
       velEl.innerHTML=`<span class="${cls}" style="font-size:26px;font-weight:900">${arrow}${kmh}</span><span style="font-size:13px;color:var(--muted);font-weight:600"> km/h</span><span style="font-size:11px;color:var(--muted);margin-left:4px">${signTxt}</span>`;
       velEl.className='dc-value';
-      if(velSub) velSub.innerHTML=`${lvl} · ${ev.source||''}<br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, ${ev.invalid?'방향도 불확실':'방향만 신뢰'}</small>`;
+      if(velSub) velSub.innerHTML=`${lvl} · ${ev.source||''}<br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, ${ev.invalid?'방향도 불확실':'현장 유향 미검증'}</small>`;
     } else {
       velEl.textContent='—';
       velEl.className='dc-value color-muted';
@@ -2794,7 +2637,7 @@ function renderSummary(b,incidentState,currentState,decision,tideRows){
         ? `<strong style="font-size:22px">${incidentState.velocity.toFixed(2)} m/s</strong> · 시속 ${(incidentState.velocity*3.6).toFixed(1)}km · ${incidentState.velInfo?.label||''}`
         : '<span style="color:#b7791f">유속 계산 불가</span>'
       }<br>
-      ${incidentState.velocity!==null?`<small class="muted">출처: ${incidentState.velSource} · 유량 Q=${incidentState.velQ?.toFixed(0)||'?'}㎥/s · 단면적 추정 포함</small><br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, 방향만 신뢰</small>`:''}
+      ${incidentState.velocity!==null?`<small class="muted">출처: ${incidentState.velSource} · 유량 Q=${incidentState.velQ?.toFixed(0)||'?'}㎥/s · 단면적 추정 포함</small><br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, 현장 유향 미검증</small>`:''}
       </span>
     </div>
     <div class="kv" style="background:#f0f7ff;border-radius:6px;padding:8px 10px">
@@ -2803,7 +2646,7 @@ function renderSummary(b,incidentState,currentState,decision,tideRows){
         ? `<strong style="font-size:22px">${currentState.velocity.toFixed(2)} m/s</strong> · 시속 ${(currentState.velocity*3.6).toFixed(1)}km · ${currentState.velInfo?.label||''}`
         : '<span style="color:#b7791f">유속 계산 불가</span>'
       }<br>
-      ${currentState.velocity!==null?`<small class="muted">출처: ${currentState.velSource} · 유량 Q=${currentState.velQ?.toFixed(0)||'?'}㎥/s · 단면적 추정 포함</small><br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, 방향만 신뢰</small>`:''}
+      ${currentState.velocity!==null?`<small class="muted">출처: ${currentState.velSource} · 유량 Q=${currentState.velQ?.toFixed(0)||'?'}㎥/s · 단면적 추정 포함</small><br><small style="color:#e05252;font-weight:700">⚠ 미검증 추정치 — 숫자는 참고용, 현장 유향 미검증</small>`:''}
       </span>
     </div>
     <div class="kv"><b>현재 조석</b><span>${fmtTidePoint(b,currentState.tide,currentState.tideActive)}</span></div>
@@ -2994,7 +2837,7 @@ function renderBoard(results=[],selectedBridge=null,currentState=null){
     const stInfo=`${b.station.replace('서울시(','').replace(')','').replace('서울시','서울')} · ${b.code}`;
     let status='';
     if(isSel&&currentState){const fc=flowClass(currentState.direction);status=`<div class="bridge-status strong ${fc}">${currentState.direction}</div><div class="muted">${currentState.speed}</div><div class="muted">수위 ${currentState.water?currentState.water.value.toFixed(2)+'m':'자료 없음'} · 방류 ${currentState.damImpact?currentState.damImpact.value.toFixed(1)+'㎥/s':'자료 없음'}</div>`;}
-    else if(sameSta&&currentState){const fc=flowClass(currentState.direction);status=`<div class="bridge-status ${fc}">동일 관측소 참고</div><div class="muted">${currentState.direction}</div>`;}
+    else if(sameSta&&currentState){status='<div class="bridge-status flow-na">같은 관측소 수위 사용 · 유향 별도 미확인</div>';}
     else status=`<div class="bridge-status flow-na">선택 시 재계산</div>`;
     return`<div class="bridge-item ${isSel?'selected':''}"><div class="bridge-top"><h3>${b.bridge}</h3><span>${stationGroupLabel(b)}</span></div><div>${stInfo}</div><div>${b.tide?(singokTideState.status==='active'?'🌊 조석 전파 중':singokTideState.status==='blocked'?'⛔ 조석 차단':'조석 구간'):'조석 제외'}</div>${status}<div class="muted small-note">${b.zone}</div></div>`;
   }).join('');
@@ -3302,10 +3145,10 @@ async function runQuery(){
   // ① 신곡수중보 수위 조회 (조석 판단 핵심)
   try{
     singokRows=await getSingokBoData(key,start,end);
-    const singokAtSearch   = nearest(singokRows, search,   SINGOK_KEYS,     60);
-    const singokAtIncident = nearest(singokRows, incident, SINGOK_KEYS,     60);
-    const singokOwlSearch  = nearest(singokRows, search,   SINGOK_OWL_KEYS, 60);
-    const singokOwlIncident= nearest(singokRows, incident, SINGOK_OWL_KEYS, 60);
+    const searchPair=pairedBoValues(singokRows,search);
+    const incidentPair=pairedBoValues(singokRows,incident);
+    const singokAtSearch=searchPair?.swl, singokOwlSearch=searchPair?.owl;
+    const singokAtIncident=incidentPair?.swl, singokOwlIncident=incidentPair?.owl;
     // 조회시점 기준으로 전역 상태 업데이트
     if(singokAtSearch){
       const swl = singokAtSearch.value;
@@ -3351,7 +3194,7 @@ async function runQuery(){
   }
   // ⑤ 조석 조회 (조석 구간만)
   if(b.tide){
-    try{ tideRows=await getTideRowsRange(tideKey||'',start,end);q.tide='정상'; }
+    try{ tideRows=await getTideRowsRange(tideKey||'',start,end);q.tide='예보'; }
     catch(e){ q.tide='실패';log('[조석 실패]',e.message); }
   }
 
@@ -3362,11 +3205,12 @@ async function runQuery(){
   if(damRows.length)q.dam=damMetric.status;else q.dam='실패';
   renderQuality(q);
 
-  // 신곡수중보 swl을 시점별로 추출
-  const singokSwlAtSearch   = nearest(singokRows,search,   SINGOK_KEYS,     60)?.value??null;
-  const singokOwlAtSearch   = nearest(singokRows,search,   SINGOK_OWL_KEYS, 60)?.value??null;
-  const singokSwlAtIncident = nearest(singokRows,incident, SINGOK_KEYS,     60)?.value??null;
-  const singokOwlAtIncident = nearest(singokRows,incident, SINGOK_OWL_KEYS, 60)?.value??null;
+  const searchBo=pairedBoValues(singokRows,search);
+  const incidentBo=pairedBoValues(singokRows,incident);
+  const singokSwlAtSearch=searchBo?.swl.value??null;
+  const singokOwlAtSearch=searchBo?.owl.value??null;
+  const singokSwlAtIncident=incidentBo?.swl.value??null;
+  const singokOwlAtIncident=incidentBo?.owl.value??null;
 
   // ★ 운항기준도 수심 DB를 상태 계산 전에 로드 — 유속 단면적에 해도 실측 수심을 쓰기 위함
   try{ await loadNavChartDB(); }catch(e){ log('[운항기준도 로드 실패]', e.message); }

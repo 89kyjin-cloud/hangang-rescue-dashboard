@@ -192,7 +192,7 @@ pre{white-space:pre-wrap;word-break:break-all;background:#06090f;color:#4a6080;b
 <header class="topbar">
   <div>
     <div class="topbar-title">🌊 한강 수색환경</div>
-    <div class="topbar-sub">Phase 3.10.1 · 정조판정 국지실측 우선(부이 실측 검증)</div>
+    <div class="topbar-sub">유향 표시 검토본 · 관측·예보·모델값 구분</div>
   </div>
   <span class="badge-warn">검증 우선</span>
 </header>
@@ -263,7 +263,7 @@ pre{white-space:pre-wrap;word-break:break-all;background:#06090f;color:#4a6080;b
     </div>
     <div class="decision-grid" id="decisionGrid">
       <div class="dc-item">
-        <div class="dc-label">물 방향</div>
+        <div class="dc-label">교량 유향</div>
         <div class="dc-value color-muted" id="dc-direction">—</div>
         <div class="dc-sub" id="dc-direction-sub">조회 전</div>
       </div>
@@ -295,7 +295,7 @@ pre{white-space:pre-wrap;word-break:break-all;background:#06090f;color:#4a6080;b
 
   <!-- ★ 2026-08-29 신규: 투신시점 물때표 (실측 기반, 접기) -->
   <div class="card">
-    <button class="toggle-btn" id="incidentTideTableToggle" aria-expanded="false">▶ 투신시점 물때표 (실측 기반)</button>
+    <button class="toggle-btn" id="incidentTideTableToggle" aria-expanded="false">▶ 투신시점 물때표 (관측 수위·조위 예보)</button>
     <div id="incidentTideTableSection" class="collapsible-section" style="display:none">
       <div id="incidentTideTablePanel" style="margin-top:8px"></div>
     </div>
@@ -424,7 +424,7 @@ pre{white-space:pre-wrap;word-break:break-all;background:#06090f;color:#4a6080;b
 
 </main>
 
-<script src="js/app.js?v=20260817-localslackpriority" defer></script>
+<script src="js/app.js?v=20261215-phase-review" defer></script>
 <script>
 document.addEventListener('DOMContentLoaded', function(){
   // API 키 접기/펼치기
@@ -471,7 +471,7 @@ document.addEventListener('DOMContentLoaded', function(){
     incidentTideTableBtn.addEventListener('click', function(){
       const open = incidentTideTableSec.style.display === 'none';
       incidentTideTableSec.style.display = open ? 'block' : 'none';
-      incidentTideTableBtn.textContent = open ? '▼ 투신시점 물때표 접기' : '▶ 투신시점 물때표 (실측 기반)';
+      incidentTideTableBtn.textContent = open ? '▼ 투신시점 물때표 접기' : '▶ 투신시점 물때표 (관측 수위·조위 예보)';
       incidentTideTableBtn.setAttribute('aria-expanded', open);
       if(open && window.renderIncidentTideTable){
         window.renderIncidentTideTable();
